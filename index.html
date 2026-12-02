@@ -275,6 +275,20 @@ kbd { font-family: inherit; font-weight: 800; padding: 1px 6px; border-radius: 6
 .task ol li.c { color: var(--green); font-weight: 800; }
 .task .ex { margin-top: 8px; font-size: .92rem; color: var(--muted); border-left: 3px solid var(--line); padding-left: 10px; }
 
+select.field { appearance: none; -webkit-appearance: none; padding-right: 40px; cursor: pointer;
+  background-image: linear-gradient(45deg, transparent 50%, var(--muted) 50%), linear-gradient(135deg, var(--muted) 50%, transparent 50%);
+  background-position: calc(100% - 22px) 50%, calc(100% - 16px) 50%; background-size: 6px 6px; background-repeat: no-repeat; }
+.tag.alt { background: color-mix(in srgb, var(--sun) 30%, var(--card-2)); color: var(--sun-ink); }
+.topic-group { margin-bottom: 26px; }
+.topic-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; margin: 0 4px 10px; }
+.topic-head h2 { margin: 0; }
+.typed { display: flex; gap: 12px; flex-wrap: wrap; }
+.typed .field { flex: 1 1 260px; }
+.big-input { min-height: 62px; font-size: 1.25rem; font-weight: 700; }
+.big-input.right { border-color: var(--green); background: var(--green-soft); }
+.big-input.wrong { border-color: var(--coral); background: var(--coral-soft); }
+.big-input:disabled { opacity: 1; color: var(--ink); -webkit-text-fill-color: var(--ink); }
+
 /* ---------- Kalender ---------- */
 .cal { display: grid; grid-template-columns: repeat(7, 1fr); gap: 6px; max-width: 420px; }
 .cal .wd { text-align: center; font-size: .78rem; font-weight: 800; color: var(--muted); }
@@ -316,6 +330,19 @@ kbd { font-family: inherit; font-weight: 800; padding: 1px 6px; border-radius: 6
 <script type="module">
 import { createClient } from 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/+esm';
 
+// Ziel für Links in E-Mails (Bestätigung, Passwort zurücksetzen). In Supabase unter
+// Auth → URL Configuration als Site URL bzw. Redirect URL (…/lernkiste/**) eintragen.
+const APP_URL = 'https://masterflo3004.github.io/lernkiste/';
+
+// Kommt der Nutzer über den Bestätigungslink? (vor createClient auslesen, bevor die Tokens aus der URL entfernt werden)
+const CONFIRM = (() => {
+  const q = new URLSearchParams(location.search), h = new URLSearchParams(location.hash.slice(1));
+  const isConfirm = q.has('bestaetigt') || h.get('type') === 'signup';
+  if (!isConfirm) return null;
+  const err = h.get('error_description') || q.get('error_description') || h.get('error') || q.get('error');
+  return { ok: !err, code: h.get('error_code') || q.get('error_code') || '', err };
+})();
+
 // Öffentlicher Publishable Key – absichtlich im Client (Schutz über RLS + Grants).
 const SUPABASE_URL = 'https://jzlhjbarhrjzffeguytd.supabase.co';
 const SUPABASE_KEY = 'sb_publishable_OJo9rBJstqbuCNUQtBvVCA_GjvAB0UA';
@@ -324,14 +351,16 @@ const sb = createClient(SUPABASE_URL, SUPABASE_KEY, {
 });
 
 const ROUND_SIZE = 5;
+const KIND = { choice: 'Multiple Choice', number: 'Zahl', text: 'Wort' };
 const VIEWS = ['lernen', 'bestenliste', 'aufgaben', 'profil'];
-const FORM_VIEWS = new Set(['auth', 'aufgaben', 'profil']);
+const FORM_VIEWS = new Set(['auth', 'aufgaben', 'profil', 'bestaetigt']);
 const USERNAME_RE = /^[A-Za-z0-9_.-]{3,20}$/;
 const TZ = 'Europe/Berlin';
 
 // ================= Zustand =================
 const S = {
   ready: false,
+  confirm: CONFIRM,      // Ansicht nach Klick auf den Bestätigungslink
   session: null,
   uid: null,
   recovery: false,       // Passwort-Zurücksetzen-Link geöffnet
@@ -349,6 +378,8 @@ const S = {
   busy: false,
   q: '',                 // Suche Aufgaben
   taskFilter: 'alle',    // alle | meine
+  lastTopic: '',         // zuletzt benutztes Thema im Editor
+  lastKind: 'choice',
   edit: null,            // Aufgabe im Editor
   formMsg: null,
   rendered: null,        // zuletzt gebaute Ansicht
@@ -367,7 +398,7 @@ const playedToday = (p) => p?.last_day === berlinDay();
 const shuffle = (a) => { a = a.slice(); for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } return a; };
 const plural = (n, one, many) => `${fmt(n)} ${n === 1 ? one : many}`;
 const route = () => { const h = location.hash.replace(/^#\/?/, '').split(/[?&]/)[0]; return VIEWS.includes(h) ? h : 'lernen'; };
-const view = () => (S.session && !S.recovery ? route() : 'auth');
+const view = () => (S.confirm ? 'bestaetigt' : S.session && !S.recovery ? route() : 'auth');
 
 function errText(e) {
   const m = (e && (e.message || e.error_description || e.msg)) || String(e || 'Unbekannter Fehler');
@@ -422,7 +453,7 @@ async function loadProfile() {
 
 async function loadTasks() {
   const [all, mine] = await Promise.all([
-    sb.from('tasks').select('id,author_id,topic,question,options,created_at,author:profiles(username)')
+    sb.from('tasks').select('id,author_id,topic,question,options,kind,created_at,author:profiles(username)')
       .order('created_at', { ascending: false }).limit(1000),
     sb.rpc('my_tasks'),
   ]);
@@ -483,7 +514,7 @@ function topics() {
 
 function renderHeader() {
   const top = $('#top'), nav = $('#nav');
-  const on = !!(S.session && S.profile && !S.recovery);
+  const on = !!(S.session && S.profile && !S.recovery && !S.confirm);
   top.hidden = nav.hidden = !on;
   if (!on) return;
   const p = S.profile, cs = currentStreak(p);
@@ -510,7 +541,7 @@ function render(force = false) {
     return;
   }
   S.rendered = v;
-  app.innerHTML = ({ auth: vAuth, lernen: vLernen, bestenliste: vBestenliste, aufgaben: vAufgaben, profil: vProfil })[v]();
+  app.innerHTML = ({ bestaetigt: vBestaetigt, auth: vAuth, lernen: vLernen, bestenliste: vBestenliste, aufgaben: vAufgaben, profil: vProfil })[v]();
   document.title = v === 'auth' ? 'Lernkiste' : `${{ lernen: 'Lernen', bestenliste: 'Bestenliste', aufgaben: 'Aufgaben', profil: 'Profil' }[v]} · Lernkiste`;
   refreshParts(v);
 }
@@ -584,6 +615,34 @@ function vAuth() {
   </section>`;
 }
 
+// ---------- E-Mail bestätigt ----------
+function vBestaetigt() {
+  const c = S.confirm;
+  if (!c.ok) {
+    const expired = /expired|invalid/i.test(c.code + ' ' + c.err);
+    return `<section class="auth">
+      <div class="hero">${ICON.logo}<h1>Link ungültig</h1>
+        <p class="muted">${expired ? 'Der Bestätigungslink ist abgelaufen oder wurde schon benutzt.' : 'Die E-Mail-Adresse konnte nicht bestätigt werden.'}</p></div>
+      <form class="card" data-form="resend" novalidate>
+        <p>Gib deine E-Mail-Adresse ein, dann schicken wir dir einen neuen Link.</p>
+        <label for="em">E-Mail</label>
+        <input class="field" id="em" name="email" type="email" autocomplete="email" autocapitalize="off" required>
+        <div style="margin-top:20px"><button class="btn block" type="submit">Neuen Link senden</button></div>
+        <p class="small" style="text-align:center;margin-top:14px"><button type="button" class="linkbtn" data-act="confirm-done">Zur Anmeldung</button></p>
+        ${msgBox(S.authMsg)}
+      </form></section>`;
+  }
+  const name = S.profile?.username;
+  return `<section class="auth">
+    <div class="hero">${ICON.logo}<h1>E-Mail bestätigt!</h1>
+      <p class="muted">${S.session ? `Willkommen bei der Lernkiste${name ? `, <strong>${esc(name)}</strong>` : ''}. Dein Konto ist jetzt aktiv.` : 'Dein Konto ist jetzt aktiv. Melde dich mit deiner E-Mail-Adresse und deinem Passwort an.'}</p></div>
+    <div class="card" style="text-align:center">
+      <p style="font-size:3rem;margin:0">🎉</p>
+      <p>Schließe jeden Tag eine Runde ab, um deine Streak aufzubauen.</p>
+      <div style="margin-top:18px"><button class="btn block" data-act="confirm-done">${S.session ? 'Los geht’s' : 'Zur Anmeldung'}</button></div>
+    </div></section>`;
+}
+
 // ---------- Lernen ----------
 function vLernen() {
   const r = S.round;
@@ -618,20 +677,34 @@ function roundCard(r) {
     const x = r.answers[i];
     return `<span class="dot ${x?.res ? (x.res.correct ? 'r' : 'w') : i === r.i ? 'cur' : ''}"></span>`;
   }).join('');
-  const rightDisp = a?.res ? it.opts.findIndex((o) => o.orig === a.res.correct_index) : -1;
-  const opts = it.opts.map((o, i) => {
-    let cls = '';
-    if (a?.res) cls = i === rightDisp ? 'right' : i === a.choice ? 'wrong' : 'dim';
-    else if (a && i === a.choice) cls = 'pick';
-    return `<button class="opt ${cls}" data-act="choose" data-i="${i}" ${a ? 'disabled' : ''}><span class="k">${i + 1}</span><span>${esc(o.text)}</span></button>`;
-  }).join('');
-  const long = it.opts.some((o) => o.text.length > 40);
+  let input, keys;
+  if (it.kind === 'choice') {
+    const rightDisp = a?.res ? it.opts.findIndex((o) => o.orig === a.res.correct_index) : -1;
+    const opts = it.opts.map((o, i) => {
+      let cls = '';
+      if (a?.res) cls = i === rightDisp ? 'right' : i === a.choice ? 'wrong' : 'dim';
+      else if (a && i === a.choice) cls = 'pick';
+      return `<button class="opt ${cls}" data-act="choose" data-i="${i}" ${a ? 'disabled' : ''}><span class="k">${i + 1}</span><span>${esc(o.text)}</span></button>`;
+    }).join('');
+    input = `<div class="opts ${it.opts.some((o) => o.text.length > 40) ? '' : 'two'}">${opts}</div>`;
+    keys = `Tasten <kbd>1</kbd>–<kbd>${it.opts.length}</kbd> wählen eine Antwort, <kbd>→</kbd> geht weiter.`;
+  } else {
+    const cls = a?.res ? (a.res.correct ? 'right' : 'wrong') : '';
+    input = `<form class="typed" data-form="answer" novalidate>
+      <input class="field big-input ${cls}" name="answer" id="answer" value="${esc(a?.text ?? '')}" ${a ? 'disabled' : ''}
+        ${it.kind === 'number' ? 'inputmode="decimal" placeholder="Zahl eingeben"' : 'placeholder="Antwort eingeben"'}
+        autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" maxlength="${it.kind === 'number' ? 40 : 200}" aria-label="Deine Antwort">
+      <button class="btn" type="submit" ${a ? 'disabled' : ''}>Prüfen</button>
+    </form>`;
+    keys = `<kbd>Enter</kbd> prüft die Antwort, <kbd>→</kbd> geht weiter.`;
+  }
   let fb = '';
   if (a?.res) {
     const res = a.res, last = r.i === r.items.length - 1;
+    const right = it.kind === 'choice' ? it.opts.find((o) => o.orig === res.correct_index)?.text : res.solution;
     fb = `<div class="feedback ${res.correct ? 'r' : 'w'}" role="status">
       <div class="t">${res.correct ? 'Richtig!' : 'Leider falsch.'}${res.gained ? `<span class="gain">+${res.gained}</span>` : ''}${res.bonus ? `<span class="gain">+${res.bonus} Bonus</span>` : ''}</div>
-      ${!res.correct ? `<p>Richtig ist: <strong>${esc(it.opts[rightDisp]?.text)}</strong></p>` : res.combo > 1 ? `<p>${res.combo} Treffer in Folge!</p>` : ''}
+      ${!res.correct ? `<p>Richtig ist: <strong>${esc(right)}</strong></p>` : res.combo > 1 ? `<p>${res.combo} Treffer in Folge!</p>` : ''}
       ${res.explanation ? `<p>${esc(res.explanation)}</p>` : ''}
       <div class="row end" style="margin-top:10px"><button class="btn" data-act="next" id="nextbtn">${last ? 'Zur Auswertung' : 'Weiter'} →</button></div>
     </div>`;
@@ -643,9 +716,9 @@ function roundCard(r) {
       <span class="pill sun" title="Punkte in dieser Runde">${ICON.star}<span class="num">${fmt(r.points)}</span></span>
     </div>
     <div class="question">${esc(it.question)}</div>
-    <div class="opts ${long ? '' : 'two'}">${opts}</div>
+    ${input}
     ${fb}
-    <div class="keys">Tasten <kbd>1</kbd>–<kbd>${it.opts.length}</kbd> wählen eine Antwort, <kbd>→</kbd> geht weiter.</div>
+    <div class="keys">${keys}</div>
   </div></section>
   <div class="row"><button class="linkbtn small" data-act="quit">Runde abbrechen</button></div>`;
 }
@@ -665,9 +738,10 @@ function roundSummary(r) {
     <ul class="review">
       ${r.items.map((it, i) => {
         const a = r.answers[i], ok = a?.res?.correct;
-        const right = it.opts.find((o) => o.orig === a?.res?.correct_index);
+        const right = it.kind === 'choice' ? it.opts.find((o) => o.orig === a?.res?.correct_index)?.text : a?.res?.solution;
         return `<li><span class="ic ${ok ? 'r' : 'w'}">${ok ? '✓' : '✗'}</span><div><div><strong>${esc(it.question)}</strong></div>
-          ${!ok && right ? `<div class="small muted">Richtig: ${esc(right.text)}</div>` : ''}</div></li>`;
+          ${!ok && it.kind !== 'choice' && a?.text ? `<div class="small muted">Deine Antwort: ${esc(a.text)}</div>` : ''}
+          ${!ok && right ? `<div class="small muted">Richtig: ${esc(right)}</div>` : ''}</div></li>`;
       }).join('')}
     </ul>
     <div class="row" style="margin-top:20px">
@@ -723,53 +797,113 @@ function vAufgaben() {
   <div id="tasklist"></div>`;
 }
 
+function solutionText(t) {
+  if (t.kind === 'number') return fmtNum(t.number_value) + (Number(t.tolerance) > 0 ? ` (±${fmtNum(t.tolerance)})` : '');
+  if (t.kind === 'text') return (t.accepted || []).join(' · ');
+  return t.options?.[t.correct_index] ?? '';
+}
+const fmtNum = (n) => String(n ?? '').replace('.', ',');
+
 function taskList() {
   const mine = new Map(S.myTasks.map((t) => [t.id, t]));
   const q = S.q.trim().toLowerCase();
   let list = S.tasks;
   if (S.taskFilter === 'meine') list = list.filter((t) => mine.has(t.id));
-  if (q) list = list.filter((t) => [t.topic, t.question, t.author?.username, ...(t.options || [])].some((x) => String(x || '').toLowerCase().includes(q)));
-  if (!list.length) return `<p class="empty">${q ? 'Keine Aufgabe passt zur Suche.' : S.taskFilter === 'meine' ? 'Du hast noch keine eigenen Aufgaben.' : 'Noch keine Aufgaben.'}</p>`;
-  return `<p class="muted small" style="margin:0 4px 10px">${plural(list.length, 'Aufgabe', 'Aufgaben')}</p>` + list.map((t) => {
-    const own = mine.get(t.id);
-    return `<article class="card task">
-      <div class="spread"><span class="tag">${esc(t.topic)}</span><span class="small muted">${t.author_id ? `von ${esc(t.author?.username || 'unbekannt')}` : 'Beispielaufgabe'}</span></div>
-      <div class="q">${esc(t.question)}</div>
-      <ol>${(t.options || []).map((o, i) => `<li class="${own && own.correct_index === i ? 'c' : ''}">${esc(o)}${own && own.correct_index === i ? ' ✓' : ''}</li>`).join('')}</ol>
-      ${own?.explanation ? `<div class="ex">${esc(own.explanation)}</div>` : ''}
-      ${own ? `<div class="row end" style="margin-top:12px">
-        <button class="btn ghost sm" data-act="edit-task" data-id="${esc(t.id)}">Bearbeiten</button>
-        <button class="btn danger sm" data-act="del-task" data-id="${esc(t.id)}">Löschen</button></div>` : ''}
-    </article>`;
-  }).join('');
+  if (q) list = list.filter((t) => [t.topic, t.question, t.author?.username, ...(t.options || []), ...(mine.get(t.id)?.accepted || [])].some((x) => String(x || '').toLowerCase().includes(q)));
+  if (!list.length) return `<p class="empty">${q ? 'Keine Aufgabe passt zur Suche.' : S.taskFilter === 'meine' ? 'Du hast noch keine eigenen Aufgaben.' : 'Noch keine Aufgaben. Leg die erste an!'}</p>`;
+  // Nach Thema gruppieren
+  const groups = new Map();
+  for (const t of list) { if (!groups.has(t.topic)) groups.set(t.topic, []); groups.get(t.topic).push(t); }
+  const total = new Map(topics());
+  return `<p class="muted small" style="margin:0 4px 10px">${plural(list.length, 'Aufgabe', 'Aufgaben')} in ${plural(groups.size, 'Thema', 'Themen')}</p>` +
+    [...groups.entries()].sort((a, b) => a[0].localeCompare(b[0], 'de')).map(([topic, items]) => `
+    <section class="topic-group">
+      <div class="topic-head">
+        <h2>${esc(topic)} <span class="muted small">${plural(items.length, 'Aufgabe', 'Aufgaben')}</span></h2>
+        <div class="row">
+          <button class="btn ghost sm" data-act="new-task" data-topic="${esc(topic)}">+ Aufgabe</button>
+          <button class="btn sm" data-act="learn-topic" data-topic="${esc(topic)}" ${total.get(topic) ? '' : 'disabled'}>Lernen</button>
+        </div>
+      </div>
+      ${items.map((t) => taskCard(t, mine.get(t.id))).join('')}
+    </section>`).join('');
+}
+
+function taskCard(t, own) {
+  const kind = t.kind || 'choice';
+  let body = '';
+  if (kind === 'choice') {
+    body = `<ol>${(t.options || []).map((o, i) => `<li class="${own && own.correct_index === i ? 'c' : ''}">${esc(o)}${own && own.correct_index === i ? ' ✓' : ''}</li>`).join('')}</ol>`;
+  } else if (own) {
+    body = `<p class="small" style="margin:6px 0 0">Antwort: <strong class="ok">${esc(solutionText(own))}</strong></p>`;
+  }
+  return `<article class="card task">
+    <div class="spread"><span class="tag ${kind !== 'choice' ? 'alt' : ''}">${KIND[kind]}</span><span class="small muted">${t.author_id ? `von ${esc(t.author?.username || 'unbekannt')}` : 'Beispielaufgabe'}</span></div>
+    <div class="q">${esc(t.question)}</div>
+    ${body}
+    ${own?.explanation ? `<div class="ex">${esc(own.explanation)}</div>` : ''}
+    ${own ? `<div class="row end" style="margin-top:12px">
+      <button class="btn ghost sm" data-act="edit-task" data-id="${esc(t.id)}">Bearbeiten</button>
+      <button class="btn danger sm" data-act="del-task" data-id="${esc(t.id)}">Löschen</button></div>` : ''}
+  </article>`;
 }
 
 function taskEditor() {
   const e = S.edit;
   const tps = topics().map(([t]) => t);
-  return `<form class="card" data-form="task" novalidate>
-    <h1>${e.id ? 'Aufgabe bearbeiten' : 'Neue Aufgabe'}</h1>
-    <label for="t-topic">Thema</label>
-    <input class="field" id="t-topic" name="topic" list="topiclist" maxlength="40" value="${esc(e.topic)}" required>
-    <datalist id="topiclist">${tps.map((t) => `<option value="${esc(t)}">`).join('')}</datalist>
-    <label for="t-q">Frage</label>
-    <textarea class="field" id="t-q" name="question" maxlength="300" required>${esc(e.question)}</textarea>
-    <div class="hint">3–300 Zeichen.</div>
-    <label>Antworten <span class="muted small">(richtige Antwort markieren)</span></label>
+  if (e.topic && !tps.includes(e.topic)) tps.push(e.topic);
+  tps.sort((a, b) => a.localeCompare(b, 'de'));
+  const isNew = e.newTopic || !tps.length;
+  const kindBtn = (k) => `<button type="button" role="radio" aria-checked="${e.kind === k}" class="${e.kind === k ? 'on' : ''}" data-act="set-kind" data-kind="${k}">${KIND[k]}</button>`;
+  let answers;
+  if (e.kind === 'number') {
+    answers = `<div class="grid2">
+      <div><label for="t-num">Richtige Zahl</label>
+        <input class="field" id="t-num" name="number" inputmode="decimal" autocomplete="off" value="${esc(e.number)}" placeholder="z. B. 7,25"></div>
+      <div><label for="t-tol">Toleranz ±</label>
+        <input class="field" id="t-tol" name="tolerance" inputmode="decimal" autocomplete="off" value="${esc(e.tolerance)}" placeholder="0"></div>
+    </div>
+    <div class="hint">Komma oder Punkt sind beide erlaubt. Mit Toleranz 0,1 zählt bei 7,25 alles von 7,15 bis 7,35 als richtig.</div>`;
+  } else if (e.kind === 'text') {
+    answers = `<label for="t-acc">Richtige Antwort</label>
+      <input class="field" id="t-acc" name="accepted" maxlength="60" autocomplete="off" value="${esc(e.accepted)}" placeholder="z. B. Kernel">
+      <label for="t-alt">Weitere richtige Schreibweisen <span class="muted small">(optional, eine pro Zeile)</span></label>
+      <textarea class="field" id="t-alt" name="alts" style="min-height:70px" placeholder="z. B. Kern">${esc(e.alts)}</textarea>
+      <div class="hint">Je 1–60 Zeichen, höchstens 10 insgesamt. Groß- und Kleinschreibung sowie Leerzeichen am Rand werden ignoriert.</div>`;
+  } else {
+    answers = `<label>Antworten <span class="muted small">(richtige Antwort markieren)</span></label>
     ${e.options.map((o, i) => `<div class="optrow">
       <input type="radio" name="correct" value="${i}" ${e.correct === i ? 'checked' : ''} aria-label="Antwort ${i + 1} ist richtig">
       <input class="field" name="opt" maxlength="140" value="${esc(o)}" placeholder="Antwort ${i + 1}" aria-label="Antwort ${i + 1}">
       ${e.options.length > 2 ? `<button type="button" class="btn ghost sm" data-act="del-opt" data-i="${i}" aria-label="Antwort ${i + 1} entfernen">✕</button>` : ''}
     </div>`).join('')}
     ${e.options.length < 6 ? `<button type="button" class="btn ghost sm" data-act="add-opt">+ Antwort</button>` : ''}
-    <div class="hint">2–6 Antworten mit je 1–140 Zeichen, genau eine ist richtig.</div>
+    <div class="hint">2–6 Antworten mit je 1–140 Zeichen, genau eine ist richtig.</div>`;
+  }
+  return `<form class="card" data-form="task" novalidate>
+    <h1>${e.id ? 'Aufgabe bearbeiten' : 'Neue Aufgabe'}</h1>
+    ${e.saved ? `<div class="msg s" role="status">${esc(e.saved)}</div>` : ''}
+    <label for="t-topicsel">Thema</label>
+    ${tps.length ? `<select class="field" id="t-topicsel" name="topicSel">
+      ${tps.map((t) => `<option value="${esc(t)}" ${!isNew && e.topic === t ? 'selected' : ''}>${esc(t)}</option>`).join('')}
+      <option value="__new" ${isNew ? 'selected' : ''}>＋ Neues Thema …</option>
+    </select>` : ''}
+    <input class="field" id="t-topic" name="topic" maxlength="40" value="${esc(isNew ? e.topic : '')}" placeholder="Name des neuen Themas, z. B. Betriebssysteme" ${isNew ? '' : 'hidden'} style="${tps.length ? 'margin-top:8px' : ''}">
+    <div class="hint">Aufgaben mit demselben Thema kannst du gemeinsam lernen.</div>
+    <label>Antworttyp</label>
+    <div class="tabs" role="radiogroup" aria-label="Antworttyp">${kindBtn('choice')}${kindBtn('number')}${kindBtn('text')}</div>
+    <label for="t-q">Frage</label>
+    <textarea class="field" id="t-q" name="question" maxlength="300" required>${esc(e.question)}</textarea>
+    <div class="hint">3–300 Zeichen.</div>
+    ${answers}
     <label for="t-ex">Erklärung <span class="muted small">(optional)</span></label>
     <textarea class="field" id="t-ex" name="explanation" maxlength="300">${esc(e.explanation)}</textarea>
     <div class="hint">Bis 300 Zeichen. Wird nach dem Beantworten angezeigt.</div>
     ${msgBox(S.formMsg)}
     <div class="row end" style="margin-top:20px">
-      <button type="button" class="btn ghost" data-act="cancel-edit">Abbrechen</button>
-      <button type="submit" class="btn">Speichern</button>
+      <button type="button" class="btn ghost" data-act="cancel-edit">${e.saved ? 'Fertig' : 'Abbrechen'}</button>
+      ${e.id ? '' : '<button type="submit" class="btn ghost" name="then" value="more">Speichern &amp; nächste</button>'}
+      <button type="submit" class="btn" name="then" value="done">Speichern</button>
     </div>
   </form>`;
 }
@@ -834,22 +968,28 @@ async function startRound() {
   if (error || !data?.length) { toast(error ? errText(error) : 'Keine Aufgaben gefunden.', 'e'); render(); return; }
   S.round = {
     id: data[0].round_id,
-    items: data.map((r) => ({ task_id: r.task_id, topic: r.topic, question: r.question, opts: shuffle(r.options.map((text, orig) => ({ text, orig }))) })),
+    items: data.map((r) => ({
+      task_id: r.task_id, topic: r.topic, question: r.question, kind: r.kind || 'choice',
+      opts: shuffle((r.options || []).map((text, orig) => ({ text, orig }))),
+    })),
     i: 0, answers: [], points: 0, done: false,
   };
   render();
   window.scrollTo({ top: 0, behavior: 'smooth' });
+  focusAnswer();
 }
 
-async function choose(i) {
+const focusAnswer = () => setTimeout(() => { const el = $('#answer'); if (el && !el.disabled) el.focus({ preventScroll: true }); }, 30);
+
+// Antwort an den Server schicken: Multiple Choice über den Index, Zahl/Wort als Text
+async function submit(extra) {
   const r = S.round;
   if (!r || r.done || S.busy || r.answers[r.i]) return;
-  const it = r.items[r.i], o = it.opts[i];
-  if (!o) return;
+  const it = r.items[r.i];
   S.busy = true;
-  r.answers[r.i] = { choice: i, res: null };
+  r.answers[r.i] = { ...extra.local, res: null };
   render();
-  const { data, error } = await sb.rpc('submit_answer', { p_round: r.id, p_task: it.task_id, p_choice: o.orig });
+  const { data, error } = await sb.rpc('submit_answer', { p_round: r.id, p_task: it.task_id, ...extra.params });
   S.busy = false;
   if (S.round !== r) return;
   if (error) {
@@ -857,16 +997,33 @@ async function choose(i) {
     toast(errText(error), 'e');
     if (/abgelaufen|beendet|nicht gefunden/i.test(error.message || '')) S.round = null;
     render();
+    focusAnswer();
     return;
   }
   r.answers[r.i].res = data;
   r.points = data.round_points;
   if (S.profile && data.profile) Object.assign(S.profile, data.profile);
-  if (data.finished) r.finished = true;
   render();
   $('#nextbtn')?.focus({ preventScroll: true });
   if (data.finished) refreshStats();
 }
+
+function choose(i) {
+  const it = S.round?.items[S.round.i], o = it?.opts[i];
+  if (!o || it.kind !== 'choice') return;
+  submit({ local: { choice: i }, params: { p_choice: o.orig } });
+}
+
+function answerText(value) {
+  const it = S.round?.items[S.round.i];
+  if (!it || it.kind === 'choice') return;
+  const v = String(value || '').trim();
+  if (!v) { toast('Bitte gib eine Antwort ein.', 'e'); return; }
+  if (it.kind === 'number' && !NUM_RE.test(v.replace(/\s/g, '').replace(',', '.'))) { toast('Bitte gib eine Zahl ein, z. B. 7,25.', 'e'); return; }
+  submit({ local: { text: v }, params: { p_text: v } });
+}
+const NUM_RE = /^[+-]?(\d+(\.\d*)?|\.\d+)$/;
+const parseNum = (s) => { const v = String(s ?? '').replace(/\s/g, '').replace(',', '.'); return NUM_RE.test(v) ? Number(v) : null; };
 
 function next() {
   const r = S.round;
@@ -875,35 +1032,68 @@ function next() {
   else r.done = true;
   render();
   window.scrollTo({ top: 0, behavior: 'smooth' });
+  focusAnswer();
 }
 
 // ================= Aufgaben-Editor =================
+function newEdit(topic = '', kind = 'choice') {
+  return { id: null, topic, newTopic: !topic, kind, question: '', options: ['', '', '', ''], correct: null, number: '', tolerance: '', accepted: '', alts: '', explanation: '', saved: null };
+}
+
 function syncEdit(form) {
   if (!S.edit || !form) return;
-  const fd = new FormData(form);
-  S.edit.topic = fd.get('topic') ?? '';
-  S.edit.question = fd.get('question') ?? '';
-  S.edit.explanation = fd.get('explanation') ?? '';
-  S.edit.options = fd.getAll('opt').map(String);
-  const c = fd.get('correct');
-  S.edit.correct = c === null ? null : Number(c);
+  const fd = new FormData(form), e = S.edit;
+  const sel = fd.get('topicSel');
+  e.newTopic = sel === null || sel === '__new';
+  e.topic = String((e.newTopic ? fd.get('topic') : sel) ?? '');
+  e.question = String(fd.get('question') ?? '');
+  e.explanation = String(fd.get('explanation') ?? '');
+  if (e.kind === 'choice') {
+    e.options = fd.getAll('opt').map(String);
+    const c = fd.get('correct');
+    e.correct = c === null ? null : Number(c);
+  } else if (e.kind === 'number') {
+    e.number = String(fd.get('number') ?? ''); e.tolerance = String(fd.get('tolerance') ?? '');
+  } else {
+    e.accepted = String(fd.get('accepted') ?? ''); e.alts = String(fd.get('alts') ?? '');
+  }
 }
 
 function validateTask(e) {
   const topic = e.topic.trim(), question = e.question.trim(), explanation = e.explanation.trim();
-  const options = e.options.map((o) => o.trim());
-  if (topic.length < 1 || topic.length > 40) return 'Das Thema braucht 1–40 Zeichen.';
+  if (topic.length < 1 || topic.length > 40) return e.newTopic ? 'Gib dem neuen Thema einen Namen (1–40 Zeichen).' : 'Das Thema braucht 1–40 Zeichen.';
   if (question.length < 3 || question.length > 300) return 'Die Frage braucht 3–300 Zeichen.';
+  if (explanation.length > 300) return 'Die Erklärung darf höchstens 300 Zeichen haben.';
+  const base = { topic, question, explanation: explanation || null, kind: e.kind, options: [], correct_index: null, accepted: null, number_value: null, tolerance: 0 };
+  if (e.kind === 'number') {
+    const n = parseNum(e.number), tol = e.tolerance.trim() === '' ? 0 : parseNum(e.tolerance);
+    if (n === null) return 'Gib die richtige Zahl ein, z. B. 7,25.';
+    if (tol === null || tol < 0) return 'Die Toleranz muss eine Zahl ab 0 sein.';
+    return { ...base, number_value: n, tolerance: tol };
+  }
+  if (e.kind === 'text') {
+    const all = [e.accepted, ...e.alts.split('\n')].map((x) => x.trim()).filter(Boolean);
+    const uniq = all.filter((x, i) => all.findIndex((y) => y.toLowerCase() === x.toLowerCase()) === i);
+    if (!e.accepted.trim()) return 'Gib die richtige Antwort ein.';
+    if (uniq.some((x) => x.length > 60)) return 'Jede Antwort darf höchstens 60 Zeichen haben.';
+    if (uniq.length > 10) return 'Höchstens 10 richtige Schreibweisen.';
+    return { ...base, accepted: uniq };
+  }
+  const options = e.options.map((o) => o.trim());
   if (options.length < 2 || options.length > 6) return 'Es braucht 2–6 Antworten.';
   if (options.some((o) => o.length < 1 || o.length > 140)) return 'Jede Antwort braucht 1–140 Zeichen. Entferne leere Antworten.';
   if (new Set(options.map((o) => o.toLowerCase())).size !== options.length) return 'Zwei Antworten sind gleich.';
   if (e.correct === null || e.correct === undefined || e.correct < 0 || e.correct >= options.length) return 'Markiere genau eine richtige Antwort.';
-  if (explanation.length > 300) return 'Die Erklärung darf höchstens 300 Zeichen haben.';
-  return { topic, question, options, correct_index: e.correct, explanation: explanation || null };
+  return { ...base, options, correct_index: e.correct };
 }
 
 // ================= Aktionen (Event-Delegation) =================
 const ACT = {
+  'confirm-done': () => {
+    S.confirm = null; S.authMsg = null; S.authMode = 'login';
+    history.replaceState(null, '', location.pathname + '#lernen');
+    render(true);
+  },
   'auth-mode': (el) => { S.authMode = el.dataset.mode; S.authMsg = null; render(true); $('#app input')?.focus(); },
   topic: (el) => { S.topic = el.dataset.topic; render(); },
   start: () => startRound(),
@@ -915,22 +1105,36 @@ const ACT = {
   },
   lbmode: (el) => { S.lbMode = el.dataset.mode; render(); },
   tfilter: (el) => { S.taskFilter = el.dataset.f; render(true); },
-  'new-task': () => {
+  'new-task': (el) => {
     S.formMsg = null;
-    S.edit = { id: null, topic: S.topic !== 'Alle' ? S.topic : '', question: '', options: ['', '', '', ''], correct: null, explanation: '' };
-    render(true); window.scrollTo({ top: 0 }); $('#t-topic')?.focus();
+    const topic = el.dataset.topic || (S.topic !== 'Alle' ? S.topic : '') || S.lastTopic || '';
+    S.edit = newEdit(topic, S.lastKind || 'choice');
+    if (location.hash !== '#aufgaben') location.hash = '#aufgaben';
+    render(true); window.scrollTo({ top: 0 }); $(S.edit.newTopic ? '#t-topic' : '#t-q')?.focus();
   },
   'edit-task': (el) => {
     const t = S.myTasks.find((x) => x.id === el.dataset.id);
     if (!t) return;
     S.formMsg = null;
-    S.edit = { id: t.id, topic: t.topic, question: t.question, options: [...t.options], correct: t.correct_index, explanation: t.explanation || '' };
+    const acc = t.accepted || [];
+    S.edit = {
+      ...newEdit(t.topic, t.kind || 'choice'), id: t.id, question: t.question, explanation: t.explanation || '',
+      options: t.kind === 'choice' || !t.kind ? [...t.options] : ['', '', '', ''], correct: t.correct_index ?? null,
+      number: t.number_value != null ? fmtNum(t.number_value) : '', tolerance: Number(t.tolerance) ? fmtNum(t.tolerance) : '',
+      accepted: acc[0] || '', alts: acc.slice(1).join('\n'),
+    };
     render(true); window.scrollTo({ top: 0 });
   },
+  'set-kind': (el) => { syncEdit(el.closest('form')); S.edit.kind = el.dataset.kind; S.lastKind = S.edit.kind; S.formMsg = null; render(true); },
+  'learn-topic': (el) => {
+    S.topic = el.dataset.topic; S.round = null; S.edit = null;
+    location.hash = '#lernen';
+    startRound();
+  },
   'cancel-edit': () => { S.edit = null; S.formMsg = null; render(true); },
-  'add-opt': (el) => { syncEdit(el.closest('form')); if (S.edit.options.length < 6) S.edit.options.push(''); render(true); $$last('input[name=opt]')?.focus(); },
+  'add-opt': (el) => { syncEdit(el.closest('form')); S.formMsg = null; if (S.edit.options.length < 6) S.edit.options.push(''); render(true); $$last('input[name=opt]')?.focus(); },
   'del-opt': (el) => {
-    syncEdit(el.closest('form'));
+    syncEdit(el.closest('form')); S.formMsg = null;
     const i = Number(el.dataset.i), e = S.edit;
     if (e.options.length <= 2) return;
     e.options.splice(i, 1);
@@ -955,6 +1159,13 @@ const ACT = {
 const $$last = (sel) => { const all = document.querySelectorAll(sel); return all[all.length - 1]; };
 
 const FORMS = {
+  async resend(f) {
+    const email = String(new FormData(f).get('email')).trim();
+    if (!/^\S+@\S+\.\S+$/.test(email)) return formMsg('e', 'Bitte gib eine gültige E-Mail-Adresse ein.');
+    const { error } = await sb.auth.resend({ type: 'signup', email, options: { emailRedirectTo: APP_URL + '?bestaetigt=1' } });
+    if (error) return formMsg('e', errText(error));
+    formMsg('s', 'Wenn die Adresse noch nicht bestätigt ist, ist ein neuer Link unterwegs.');
+  },
   async login(f) {
     const fd = new FormData(f), email = String(fd.get('email')).trim(), password = String(fd.get('password'));
     if (!email || !password) return formMsg('e', 'Bitte E-Mail und Passwort eingeben.');
@@ -971,7 +1182,7 @@ const FORMS = {
     const av = await sb.rpc('username_available', { p_name: username });
     if (av.error) return formMsg('e', errText(av.error));
     if (!av.data) return formMsg('e', 'Dieser Benutzername ist schon vergeben.');
-    const { data, error } = await sb.auth.signUp({ email, password, options: { data: { username }, emailRedirectTo: appUrl() } });
+    const { data, error } = await sb.auth.signUp({ email, password, options: { data: { username }, emailRedirectTo: APP_URL + '?bestaetigt=1' } });
     if (error) return formMsg('e', errText(error));
     if (!data.session) {
       S.authMode = 'login';
@@ -982,7 +1193,7 @@ const FORMS = {
   async forgot(f) {
     const email = String(new FormData(f).get('email')).trim();
     if (!/^\S+@\S+\.\S+$/.test(email)) return formMsg('e', 'Bitte gib eine gültige E-Mail-Adresse ein.');
-    const { error } = await sb.auth.resetPasswordForEmail(email, { redirectTo: appUrl() });
+    const { error } = await sb.auth.resetPasswordForEmail(email, { redirectTo: APP_URL });
     if (error) return formMsg('e', errText(error));
     formMsg('s', 'Wenn es ein Konto mit dieser Adresse gibt, ist der Link unterwegs. Schau in dein Postfach.');
   },
@@ -1014,24 +1225,33 @@ const FORMS = {
     render(true);
     S.formMsg = null;
   },
-  async task(f) {
+  async task(f, submitter) {
     syncEdit(f);
     const v = validateTask(S.edit);
-    if (typeof v === 'string') { S.formMsg = { t: 'e', m: v }; render(true); return; }
+    if (typeof v === 'string') { S.formMsg = { t: 'e', m: v }; S.edit.saved = null; render(true); return; }
     const q = S.edit.id ? sb.from('tasks').update(v).eq('id', S.edit.id) : sb.from('tasks').insert(v);
     const { error } = await q;
     if (error) { S.formMsg = { t: 'e', m: errText(error) }; render(true); return; }
     const wasNew = !S.edit.id;
-    S.edit = null; S.formMsg = null;
-    toast(wasNew ? 'Aufgabe angelegt.' : 'Aufgabe gespeichert.');
+    S.lastTopic = v.topic; S.lastKind = v.kind; S.formMsg = null;
     await loadTasks().catch((e) => toast(errText(e), 'e'));
+    if (wasNew && submitter?.value === 'more') {
+      // Gleiches Thema und gleicher Antworttyp für die nächste Aufgabe
+      const n = (S.tasks.filter((t) => t.topic === v.topic)).length;
+      S.edit = { ...newEdit(v.topic, v.kind), saved: `Gespeichert – das Thema „${v.topic}“ hat jetzt ${plural(n, 'Aufgabe', 'Aufgaben')}.` };
+      render(true); window.scrollTo({ top: 0 }); $('#t-q')?.focus();
+      return;
+    }
+    S.edit = null;
+    toast(wasNew ? 'Aufgabe angelegt.' : 'Aufgabe gespeichert.');
     render(true);
   },
+  async answer(f) { answerText(new FormData(f).get('answer')); },
 };
 
 function formMsg(t, m) {
   const v = view();
-  if (v === 'auth') S.authMsg = { t, m }; else S.formMsg = { t, m };
+  if (v === 'auth' || v === 'bestaetigt') S.authMsg = { t, m }; else S.formMsg = { t, m };
   // Nur die Meldung ersetzen, damit Eingaben erhalten bleiben.
   const form = document.activeElement?.closest?.('form') || $('#app form');
   if (!form) return;
@@ -1040,10 +1260,9 @@ function formMsg(t, m) {
   const box = document.createElement('div');
   box.className = 'msg ' + t; box.setAttribute('role', 'status'); box.textContent = m;
   btnRow ? btnRow.after(box) : form.append(box);
-  if (v !== 'auth') S.formMsg = null;
+  if (v !== 'auth' && v !== 'bestaetigt') S.formMsg = null;
 }
 
-function appUrl() { return location.origin + location.pathname; }
 
 document.addEventListener('click', (ev) => {
   const el = ev.target.closest('[data-act]');
@@ -1061,9 +1280,17 @@ document.addEventListener('submit', async (ev) => {
   const btn = f.querySelector('button[type=submit]');
   if (btn?.disabled) return;
   if (btn) btn.disabled = true;
-  try { await fn(f); }
+  try { await fn(f, ev.submitter); }
   catch (e) { console.error(e); formMsg('e', errText(e)); }
   finally { if (btn && btn.isConnected) btn.disabled = false; }
+});
+
+document.addEventListener('change', (ev) => {
+  if (ev.target.name === 'topicSel') {
+    const inp = $('#t-topic'), isNew = ev.target.value === '__new';
+    if (S.edit) { S.edit.newTopic = isNew; S.edit.topic = isNew ? '' : ev.target.value; }
+    inp.hidden = !isNew; if (isNew) { inp.value = ''; inp.focus(); }
+  }
 });
 
 document.addEventListener('input', (ev) => {
