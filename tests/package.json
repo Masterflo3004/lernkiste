@@ -1,0 +1,11 @@
+{
+  "name": "lernkiste-tests",
+  "private": true,
+  "description": "Browser-Test der Lernkiste gegen ein nachgebautes Supabase-Backend (Playwright wird global erwartet)",
+  "scripts": {
+    "e2e": "node e2e.cjs"
+  },
+  "devDependencies": {
+    "@supabase/supabase-js": "^2.120.0"
+  }
+}
